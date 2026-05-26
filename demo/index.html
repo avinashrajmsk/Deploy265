@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Svara TTS — Live Demo</title>
+<style>
+  :root { --bg:#0b0f1a; --card:#141a2b; --accent:#6366f1; --accent2:#22d3ee; --text:#e6e9f2; --muted:#9aa3b2; --ok:#22c55e; --err:#ef4444; }
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:linear-gradient(135deg,#0b0f1a,#111827);color:var(--text);min-height:100vh;padding:20px}
+  .wrap{max-width:780px;margin:40px auto}
+  h1{font-size:28px;margin:0 0 6px;background:linear-gradient(90deg,#6366f1,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+  p.sub{color:var(--muted);margin:0 0 24px}
+  .card{background:var(--card);border:1px solid #1f2740;border-radius:14px;padding:20px;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+  label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
+  textarea,select,input{width:100%;padding:12px 14px;background:#0e1426;border:1px solid #243056;color:var(--text);border-radius:10px;font-size:15px;font-family:inherit;outline:none}
+  textarea{min-height:120px;resize:vertical}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  button{margin-top:18px;width:100%;padding:14px;background:linear-gradient(90deg,#6366f1,#22d3ee);color:#fff;border:0;border-radius:10px;font-size:16px;font-weight:600;cursor:pointer;transition:transform .15s}
+  button:hover{transform:translateY(-1px)} button:disabled{opacity:.55;cursor:not-allowed;transform:none}
+  .status{margin-top:14px;padding:10px 12px;border-radius:8px;font-size:14px;display:none}
+  .status.ok{background:rgba(34,197,94,.12);color:var(--ok);border:1px solid rgba(34,197,94,.3);display:block}
+  .status.err{background:rgba(239,68,68,.12);color:var(--err);border:1px solid rgba(239,68,68,.3);display:block}
+  .status.info{background:rgba(99,102,241,.12);color:var(--accent2);border:1px solid rgba(99,102,241,.3);display:block}
+  audio{width:100%;margin-top:16px;display:none}
+  audio.show{display:block}
+  .links{margin-top:18px;font-size:13px;color:var(--muted);text-align:center}
+  .links a{color:var(--accent2);text-decoration:none}
+  .badge{display:inline-block;padding:3px 8px;background:rgba(34,211,238,.12);color:var(--accent2);border-radius:6px;font-size:11px;margin-left:6px}
+  .examples{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+  .examples button{margin:0;padding:6px 10px;width:auto;font-size:12px;font-weight:500;background:#1b2440;border:1px solid #2a3560}
+  footer{margin-top:24px;text-align:center;font-size:12px;color:var(--muted)}
+  .spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite;margin-right:8px;vertical-align:middle}
+  @keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Svara TTS <span class="badge">L4 GPU · Modal</span></h1>
+  <p class="sub">Multilingual Indic TTS — type any text below, click Generate, and hear it speak.</p>
+
+  <div class="card">
+    <label for="text">Text to speak</label>
+    <textarea id="text" placeholder="यहाँ हिंदी या Hinglish में कुछ लिखिए...">नमस्ते दोस्तों! मेरा नाम स्वर है। मैं आपकी टीटीएस सेवा हूँ। बताइए, मैं आपके लिए क्या बोलूँ?</textarea>
+
+    <div class="examples">
+      <button type="button" onclick="setText('नमस्ते, आप कैसे हैं? आज मौसम बहुत सुहावना है।')">Hindi greeting</button>
+      <button type="button" onclick="setText('Hello bhai, kaise ho? Aaj ka weather bahut accha hai, chalo coffee peene chalte hain.')">Hinglish</button>
+      <button type="button" onclick="setText('आज मुझे बहुत खुशी हो रही है, मेरी आवाज़ सुनकर! <happy>')">Happy emotion</button>
+      <button type="button" onclick="setText('Hello, this is Svara speaking. I support nineteen Indic languages including Hindi, Tamil, Bengali, and Telugu.')">English</button>
+    </div>
+
+    <div class="row">
+      <div>
+        <label for="lang">Language</label>
+        <select id="lang">
+          <option value="hi" selected>Hindi (हिन्दी)</option>
+          <option value="hinglish">Hinglish</option>
+          <option value="en">English</option>
+          <option value="bn">Bengali</option>
+          <option value="mr">Marathi</option>
+          <option value="te">Telugu</option>
+          <option value="ta">Tamil</option>
+          <option value="kn">Kannada</option>
+          <option value="ml">Malayalam</option>
+          <option value="gu">Gujarati</option>
+          <option value="pa">Punjabi</option>
+          <option value="ne">Nepali</option>
+        </select>
+      </div>
+      <div>
+        <label for="gender">Voice</label>
+        <select id="gender">
+          <option value="Female" selected>Female</option>
+          <option value="Male">Male</option>
+        </select>
+      </div>
+    </div>
+
+    <button id="gen" onclick="generate()">🎙️ Generate Speech</button>
+    <div id="status" class="status"></div>
+    <audio id="player" controls></audio>
+    <div class="links">
+      Endpoint: <code>callingagentmsk-kkg--svara-tts-service-svaratts-web.modal.run</code>
+    </div>
+  </div>
+
+  <footer>Powered by <b>kenpath/svara-tts-v1</b> · 16kHz mono PCM16 · Telephony-ready</footer>
+</div>
+
+<script>
+  // NOTE: API key is exposed here only because this is a demo. In production,
+  // proxy through your own backend so the key never reaches the browser.
+  const ENDPOINT = "https://callingagentmsk-kkg--svara-tts-service-svaratts-web.modal.run/synthesize";
+  const API_KEY  = "svara_a8f3k2m9p1q4w7e6r5t8y2u9i3o1l4xz";
+
+  function setText(t){ document.getElementById("text").value = t; }
+  function setStatus(cls, msg){
+    const el = document.getElementById("status");
+    el.className = "status " + cls;
+    el.innerHTML = msg;
+  }
+
+  async function generate(){
+    const text = document.getElementById("text").value.trim();
+    const language = document.getElementById("lang").value;
+    const gender = document.getElementById("gender").value;
+    const btn = document.getElementById("gen");
+    const audio = document.getElementById("player");
+
+    if(!text){ setStatus("err", "Please enter some text."); return; }
+
+    btn.disabled = true;
+    audio.classList.remove("show");
+    setStatus("info", '<span class="spinner"></span>Generating... (cold start can take up to 60s on first request)');
+
+    const t0 = performance.now();
+    try {
+      const res = await fetch(ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-API-Key": API_KEY
+        },
+        body: JSON.stringify({ text, language, gender })
+      });
+      if(!res.ok){
+        const txt = await res.text();
+        throw new Error(`HTTP ${res.status}: ${txt.slice(0,200)}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      audio.src = url;
+      audio.classList.add("show");
+      audio.play().catch(()=>{});
+      const ms = Math.round(performance.now() - t0);
+      setStatus("ok", `✅ Done in ${ms} ms · ${(blob.size/1024).toFixed(1)} KB · 16kHz mono PCM16 WAV`);
+    } catch(e){
+      setStatus("err", "❌ " + e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+</script>
+</body>
+</html>
