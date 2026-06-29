@@ -69,6 +69,40 @@ LANG_MAP = {
 STYLE_RE = re.compile(r"<(neutral|formal|chat|clear|happy|surprise|sad|fear|anger|disgust)>")
 
 
+def _ensure_models_downloaded():
+    """Download model weights to the shared volume once. Runs on CPU during the
+    snapshot phase so the (slow) network download is never on the hot path."""
+    from huggingface_hub import snapshot_download
+
+    hf_token = os.environ.get("HF_TOKEN")
+
+    os.makedirs(SVARA_DIR, exist_ok=True)
+    if not os.path.exists(os.path.join(SVARA_DIR, "config.json")):
+        print(f"[download] fetching {SVARA_MODEL_ID} ...")
+        snapshot_download(
+            repo_id=SVARA_MODEL_ID,
+            local_dir=SVARA_DIR,
+            token=hf_token,
+            allow_patterns=[
+                "config.json",
+                "chat_template.jinja",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "*.safetensors",
+                "model.safetensors.index.json",
+            ],
+        )
+    os.makedirs(SNAC_DIR, exist_ok=True)
+    if not os.path.exists(os.path.join(SNAC_DIR, "config.json")):
+        print(f"[download] fetching {SNAC_MODEL_ID} ...")
+        snapshot_download(repo_id=SNAC_MODEL_ID, local_dir=SNAC_DIR, token=hf_token)
+    try:
+        model_cache.commit()
+    except Exception:
+        pass
+
+
 @app.cls(
     gpu="L4",
     image=image,
@@ -77,16 +111,30 @@ STYLE_RE = re.compile(r"<(neutral|formal|chat|clear|happy|surprise|sad|fear|ange
         modal.Secret.from_name("hf_token"),
     ],
     volumes={"/models": model_cache},
-    min_containers=0,
-    scaledown_window=30,
+    # Keep ONE container always warm so production calls have ~zero cold start.
+    # Cold start only happens on (re)deploy or if a second concurrent burst
+    # needs to scale out.
+    min_containers=1,
+    # Keep idle containers alive for 5 min before scaling down -> bursts of
+    # traffic reuse a warm container instead of paying the load cost each time.
+    scaledown_window=300,
     timeout=600,
+    # Memory snapshots: Modal snapshots the process after the CPU-only init
+    # (weights loaded into CPU RAM) so future cold starts restore from the
+    # snapshot instead of re-running it. Big win on load time.
+    enable_memory_snapshot=True,
 )
 @modal.concurrent(max_inputs=4)
 class SvaraTTS:
-    @modal.enter()
-    def load(self):
+    @modal.enter(snap=True)
+    def load_cpu(self):
+        """CPU-only phase — captured in the memory snapshot.
+
+        We download weights and build the model on CPU here. This is the
+        expensive, deterministic part; snapshotting it means later cold starts
+        skip the download + CPU construction entirely.
+        """
         import torch
-        from huggingface_hub import snapshot_download
         from transformers import AutoTokenizer, AutoModelForCausalLM
         from snac import SNAC
 
@@ -94,71 +142,55 @@ class SvaraTTS:
         self.lock = asyncio.Lock()
         t0 = time.time()
 
-        hf_token = os.environ.get("HF_TOKEN")
+        _ensure_models_downloaded()
 
-        # Download Svara
-        os.makedirs(SVARA_DIR, exist_ok=True)
-        if not os.path.exists(os.path.join(SVARA_DIR, "config.json")):
-            print(f"[load] downloading {SVARA_MODEL_ID} ...")
-            snapshot_download(
-                repo_id=SVARA_MODEL_ID,
-                local_dir=SVARA_DIR,
-                token=hf_token,
-                allow_patterns=[
-                    "config.json",
-                    "chat_template.jinja",
-                    "tokenizer.json",
-                    "tokenizer_config.json",
-                    "special_tokens_map.json",
-                    "*.safetensors",
-                    "model.safetensors.index.json",
-                ],
-            )
-        # Download SNAC
-        os.makedirs(SNAC_DIR, exist_ok=True)
-        if not os.path.exists(os.path.join(SNAC_DIR, "config.json")):
-            print(f"[load] downloading {SNAC_MODEL_ID} ...")
-            snapshot_download(
-                repo_id=SNAC_MODEL_ID,
-                local_dir=SNAC_DIR,
-                token=hf_token,
-            )
-        try:
-            model_cache.commit()
-        except Exception:
-            pass
-
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        if self.device == "cuda" and torch.cuda.is_bf16_supported():
-            self.dtype = torch.bfloat16
-        elif self.device == "cuda":
-            self.dtype = torch.float16
-        else:
-            self.dtype = torch.float32
-
-        print(f"[load] device={self.device} dtype={self.dtype}")
+        # bf16 is fine to materialise on CPU; we move to GPU in the gpu phase.
+        self.dtype = torch.bfloat16
 
         self.tokenizer = AutoTokenizer.from_pretrained(SVARA_DIR)
         self.model = AutoModelForCausalLM.from_pretrained(
             SVARA_DIR, torch_dtype=self.dtype
-        ).to(self.device)
+        )
         self.model.eval()
-        # Use more of L4's 24GB for KV cache (default is fine for HF generate)
 
-        self.snac = SNAC.from_pretrained(SNAC_MODEL_ID, cache_dir=SNAC_DIR).to(self.device)
+        self.snac = SNAC.from_pretrained(SNAC_MODEL_ID, cache_dir=SNAC_DIR)
         self.snac.eval()
 
-        # dry inference
+        self.device = "cpu"
+        print(f"[load_cpu] snapshot-ready in {int((time.time() - t0) * 1000)} ms")
+
+    @modal.enter(snap=False)
+    def load_gpu(self):
+        """GPU phase — runs after snapshot restore on every container start.
+
+        Only moves the already-built models onto the GPU + one warm inference.
+        This is the only work paid on a cold start now.
+        """
+        import torch
+
+        t0 = time.time()
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if self.device == "cuda" and not torch.cuda.is_bf16_supported():
+            # fall back to fp16 on GPUs without bf16
+            self.dtype = torch.float16
+            self.model = self.model.to(self.dtype)
+            self.snac = self.snac.to(self.dtype)
+
+        self.model = self.model.to(self.device)
+        self.snac = self.snac.to(self.device)
+        print(f"[load_gpu] device={self.device} dtype={self.dtype}")
+
+        # Warm the CUDA kernels / compile graphs with a tiny inference so the
+        # FIRST real request is fast too.
         try:
-            self._generate_audio_sync("नमस्ते", "hi", "Female")
-            print("[load] dry inference ok")
+            self._generate_audio_sync("नमस्ते", "hi", "Female", max_new_tokens=64)
+            print("[load_gpu] warm inference ok")
         except Exception as e:
-            print(f"[load] dry inference warning: {e}")
+            print(f"[load_gpu] warm inference warning: {e}")
 
         self.ready = True
-        ms = int((time.time() - t0) * 1000)
-        self._load_ms = ms
-        print(f"[load] ready in {ms} ms")
+        self._load_ms = int((time.time() - t0) * 1000)
+        print(f"[load_gpu] ready in {self._load_ms} ms")
 
     def _process_prompt(self, language: str, gender: str, text: str):
         import torch
@@ -244,9 +276,24 @@ class SvaraTTS:
     def web(self):
         from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
         from fastapi.responses import Response, JSONResponse
+        from fastapi.middleware.cors import CORSMiddleware
         from audio_utils import resample_to_16k_pcm16, pcm16_to_wav_bytes, chunk_pcm16, CHUNK_BYTES
 
         api = FastAPI(title="Svara TTS")
+
+        # CORS: browser sends an OPTIONS preflight before any POST that carries a
+        # custom header (X-API-Key). Without this middleware FastAPI answers the
+        # preflight with 405 Method Not Allowed and the request never reaches POST.
+        api.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],          # demo is public; tighten to your domains in prod
+            allow_credentials=False,
+            allow_methods=["*"],          # includes OPTIONS, POST, GET
+            allow_headers=["*"],          # includes X-API-Key, Content-Type
+            expose_headers=["*"],
+            max_age=86400,                # cache preflight for 24h -> fewer OPTIONS calls
+        )
+
         AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "")
 
         def _check_auth(x_api_key: str):

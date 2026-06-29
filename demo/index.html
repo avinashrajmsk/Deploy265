@@ -111,7 +111,7 @@
 
     btn.disabled = true;
     audio.classList.remove("show");
-    setStatus("info", '<span class="spinner"></span>Generating... (cold start can take up to 60s on first request)');
+    setStatus("info", '<span class="spinner"></span>Generating... (usually a few seconds; first request after a redeploy may take longer)');
 
     const t0 = performance.now();
     try {

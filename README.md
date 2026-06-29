@@ -21,6 +21,16 @@ modal deploy modal_app.py
 ## Audio
 - Model output: 24kHz → resampled to 16kHz mono 16-bit PCM (telephony-ready).
 
+## Cold start & CORS
+- **CORS**: the FastAPI app enables `CORSMiddleware` so browser preflight
+  `OPTIONS /synthesize` requests succeed (previously these returned **405**).
+- **Warm container**: `min_containers=1` + `scaledown_window=300` keeps one GPU
+  container alive, so normal requests have ~zero cold start.
+- **Memory snapshot**: `enable_memory_snapshot=True` with split
+  `@modal.enter(snap=True)` (CPU download/build) and `@modal.enter(snap=False)`
+  (GPU move + warm inference) cuts the only remaining cold start (after a
+  redeploy) drastically.
+
 ## Test
 ```bash
 python client_test.py https://<your-modal-url> svara_<your_api_key>
